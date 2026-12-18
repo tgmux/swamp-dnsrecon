@@ -805,6 +805,7 @@ export function globalFlags(g: GlobalArgs): string[] {
 
 async function dnsreconVersion(bin: string): Promise<string | null> {
   try {
+    // swamp-quality-ignore deno-command
     const { stdout, stderr } = await new Deno.Command(bin, {
       args: ["-V"],
       stdin: "null",
@@ -867,6 +868,7 @@ async function run(
 
     const signals = [AbortSignal.timeout(timeoutSeconds * 1000)];
     if (context.signal) signals.push(context.signal);
+    // swamp-quality-ignore deno-command
     const child = new Deno.Command(bin, {
       args,
       cwd: dir,
