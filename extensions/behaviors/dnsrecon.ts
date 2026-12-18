@@ -1196,6 +1196,14 @@ export const behavior = {
   type: "@dodgy-cloud/dnsrecon",
   version: "2026.12.18.2",
   globalArguments: GlobalArgsSchema,
+  upgrades: [
+    {
+      toVersion: "2026.12.18.2",
+      description:
+        "Adds the optional compareWithIncomplete argument (default false, applied in code); existing arguments are unchanged",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+  ],
   resources: {
     records: {
       description:

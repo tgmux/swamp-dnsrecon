@@ -13,6 +13,7 @@ import {
   checkNameServers,
   diff,
   type DnsRecord,
+  GlobalArgsSchema,
   globalFlags,
   legacyRecords,
   logErrors,
@@ -1306,4 +1307,12 @@ Deno.test("a missing dnsrecon, or an old one with a DoT name server, fails befor
     "1.7 or later",
   );
   await assertRejects(() => Deno.stat(`${dir}/args`));
+});
+
+Deno.test("the upgrade to 2026.12.18.2 leaves existing arguments as they are", () => {
+  const [upgrade] = behavior.upgrades;
+  assertEquals(upgrade.toVersion, behavior.version);
+  const old = { dnsreconPath: "/opt/dnsrecon", removeAfterMisses: 3 };
+  assertEquals(upgrade.upgradeAttributes(old), old);
+  GlobalArgsSchema.parse(upgrade.upgradeAttributes(old));
 });
