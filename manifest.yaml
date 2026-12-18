@@ -4,8 +4,9 @@ version: "2026.12.18.2"
 description: |
   Runs dnsrecon against a domain or an IP range and keeps every record it
   finds as swamp data: normalized, deduplicated, and compared with the last
-  complete scan of the same target with the same settings. Flags name servers that allow zone transfers,
-  answer recursive queries for anyone, or disclose their BIND version.
+  complete scan of the same target with the same settings. Flags name servers
+  that allow zone transfers, answer recursive queries for anyone, or disclose
+  their BIND version.
 license: MIT
 repository: https://github.com/tgmux/swamp-dnsrecon
 labels:
