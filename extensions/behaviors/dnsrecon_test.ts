@@ -14,10 +14,13 @@ import {
   diff,
   type DnsRecord,
   globalFlags,
+  legacyRecords,
   logErrors,
   parseIPv6,
   parseOutput,
+  pickBaseline,
   type Profile,
+  profileKey,
   profileNameServers,
   rangeSize,
   type RecordsData,
@@ -468,6 +471,15 @@ Deno.test("profileNameServers keeps redacted URLs apart by a hash", async () => 
     "192.0.2.1",
     "192.0.2.2",
   ]);
+  // Host names lowercased, duplicates dropped, URLs left alone.
+  assertEquals(
+    await profileNameServers([
+      "NS1.Example.test,ns1.example.test",
+      "192.0.2.1,192.0.2.1",
+      "tls://DoT.Example.test",
+    ]),
+    ["192.0.2.1", "ns1.example.test", "tls://DoT.Example.test"],
+  );
 });
 
 // ---------------------------------------------------------------- diff
@@ -476,7 +488,7 @@ Deno.test("diff: first scan, and a profile change is not compared", () => {
   const recs = parseOutput(STD, T0).records;
   assertEquals(
     diff(null, recs, PROFILE, OK).changes.note,
-    "first scan of this target",
+    "first scan of this target with these settings",
   );
   const other = { ...PROFILE, nameServers: ["192.0.2.53"], tcp: true };
   const { changes, stored: keep } = diff(stored(recs), [], other, OK);
@@ -546,6 +558,123 @@ Deno.test("diff: zone-transfer records survive a failed transfer and are not 'ad
   );
   assertEquals(back.changes.added, []);
   assertEquals(back.stored.filter((r) => r.stale), []);
+});
+
+Deno.test("profileKey is stable and tells profiles apart", async () => {
+  const key = await profileKey(PROFILE);
+  assert(/^[0-9a-f]{12}$/.test(key));
+  const reordered = Object.fromEntries(
+    Object.entries(PROFILE).reverse(),
+  ) as Profile;
+  assertEquals(await profileKey(reordered), key);
+  assert((await profileKey({ ...PROFILE, types: ["crt"] })) !== key);
+  assert((await profileKey({ ...PROFILE, tcp: true })) !== key);
+});
+
+Deno.test("legacyRecords reads only records from before baselines, and takes completeness from the matching scan", () => {
+  const old = stored(parseOutput(STD, T0).records); // no complete field
+  const complete = (scan: unknown) => legacyRecords(old, scan).data?.complete;
+  assertEquals(complete({ startedAt: T0, complete: false }), false);
+  assertEquals(complete({ startedAt: T0, complete: true }), true);
+  // Different scan, or a scan without the field: unknown.
+  assertEquals(complete({ startedAt: T1, complete: true }), undefined);
+  assertEquals(complete({ startedAt: T0 }), undefined);
+  assertEquals(complete(null), undefined);
+  // Records written by this version are not legacy.
+  assertEquals(legacyRecords({ ...old, complete: true }, null), {
+    data: null,
+    unreadable: false,
+  });
+  assertEquals(legacyRecords({ records: "nope" }, null).unreadable, true);
+  assertEquals(legacyRecords(null, null), { data: null, unreadable: false });
+  // Name servers normalized as profiles are now built.
+  const mixed = stored([], {
+    ...PROFILE,
+    nameServers: ["NS1.Example.test", "ns1.example.test"],
+  });
+  assertEquals(legacyRecords(mixed, null).data?.profile.nameServers, [
+    "ns1.example.test",
+  ]);
+});
+
+Deno.test("pickBaseline prefers the baseline, falls back to matching legacy records, and skips incomplete or unknown ones by default", () => {
+  const recs = parseOutput(STD, T0).records;
+  const crt = { ...PROFILE, types: ["crt"] };
+  const base = { ...stored(recs), complete: true };
+  const legacy = (data: RecordsData | null) => ({ data, unreadable: false });
+  // The baseline wins over legacy records of another profile.
+  assertEquals(
+    pickBaseline(
+      {
+        baseline: base,
+        legacy: legacy({ ...stored([], crt, T1), complete: true }),
+      },
+      PROFILE,
+      false,
+    ).previous?.scannedAt,
+    T0,
+  );
+  // No baseline: legacy records are used only if their profile matches.
+  assertEquals(
+    pickBaseline({ baseline: null, legacy: legacy(base) }, PROFILE, false)
+      .previous?.scannedAt,
+    T0,
+  );
+  const other = pickBaseline(
+    {
+      baseline: null,
+      legacy: legacy({ ...stored(recs, crt), complete: true }),
+    },
+    PROFILE,
+    false,
+  );
+  assertEquals(other.previous, null);
+  assertStringIncludes(other.note!, `(${T0}) had other settings`);
+  assertEquals(
+    pickBaseline({ baseline: null, legacy: legacy(null) }, PROFILE, false),
+    { previous: null, note: null },
+  );
+  // Incomplete, or not known to be complete: skipped unless compareWithIncomplete.
+  for (
+    const [complete, why] of [[false, "was incomplete"], [
+      undefined,
+      "older version",
+    ]] as const
+  ) {
+    const partial = { ...base, complete };
+    for (
+      const s of [
+        { baseline: partial, legacy: legacy(null) },
+        { baseline: null, legacy: legacy(partial) },
+      ]
+    ) {
+      const skipped = pickBaseline(s, PROFILE, false);
+      assertEquals(skipped.previous, null);
+      assertStringIncludes(skipped.note!, why);
+      assertEquals(pickBaseline(s, PROFILE, true).previous?.scannedAt, T0);
+    }
+  }
+  const unreadable = {
+    previous: null,
+    note:
+      "the stored records could not be read, so this counts as a first scan",
+  };
+  assertEquals(
+    pickBaseline(
+      { baseline: { records: "nope" }, legacy: legacy(null) },
+      PROFILE,
+      false,
+    ),
+    unreadable,
+  );
+  assertEquals(
+    pickBaseline(
+      { baseline: null, legacy: { data: null, unreadable: true } },
+      PROFILE,
+      false,
+    ),
+    unreadable,
+  );
 });
 
 // ---------------------------------------------------------------- targets
@@ -705,6 +834,8 @@ Deno.test("enumerate runs dnsrecon, writes records/scan/raw/log, and diffs again
           ...PROFILE,
           nameServers: servers,
         }),
+        // What 2026.12.18.1 wrote with them: tells that the scan was complete.
+        "scan-example.test": { startedAt: T0, complete: true },
       },
     });
   const result = await exec(
@@ -712,7 +843,7 @@ Deno.test("enumerate runs dnsrecon, writes records/scan/raw/log, and diffs again
     { domain: "Example.test.", types: ["std", "axfr"] },
     context,
   );
-  assertEquals(result.dataHandles.length, 4);
+  assertEquals(result.dataHandles.length, 5);
 
   const args = (await Deno.readTextFile(`${dir}/args`)).trim().split("\n");
   assertEquals(args.slice(0, 4), ["-d", "example.test", "-t", "axfr,std"]);
@@ -729,6 +860,13 @@ Deno.test("enumerate runs dnsrecon, writes records/scan/raw/log, and diffs again
   assertEquals(scan.findings.length, 3);
   assertEquals(scan.changes.comparedWith, T0);
   assertEquals(scan.changes.added.length, 3); // internal A, CNAME, HINFO
+  assertEquals(scan.changes.baselineUpdated, true);
+  const key = await profileKey({ ...PROFILE, nameServers: servers });
+  assertEquals(scan.changes.baseline, `baseline-example.test-${key}`);
+  assertEquals(
+    written[scan.changes.baseline!],
+    written["records-example.test"],
+  );
   assert(scan.command.includes("https://dns.example/…"));
   const stored_ = [
     ...getWrittenResources().map((r) => [r.name, JSON.stringify(r.data)]),
@@ -788,22 +926,261 @@ Deno.test("enumerate passes brt options and records the dictionary's hash", asyn
   );
 });
 
-Deno.test("enumerate marks a scan with dnsrecon errors incomplete", async () => {
+Deno.test("enumerate marks a scan with dnsrecon errors incomplete and does not make it the baseline", async () => {
   const { bin } = await fakeDnsrecon({
     output: STD,
     log: "2026-12-18T00:00:00 ERROR A timeout error occurred.\n",
   });
-  const { context, getWrittenResources } = createModelTestContext({
-    methodName: "enumerate",
-    globalArgs: { dnsreconPath: bin },
+  for (const compareWithIncomplete of [undefined, true]) {
+    const { context, getWrittenResources } = createModelTestContext({
+      methodName: "enumerate",
+      globalArgs: { dnsreconPath: bin, compareWithIncomplete },
+    });
+    await exec("enumerate", { domain: "example.test" }, context);
+    const written = getWrittenResources();
+    const scan = written.find((r) => r.name === "scan-example.test")!
+      .data as ScanData;
+    assertEquals([scan.complete, scan.errors], [false, [
+      "A timeout error occurred.",
+    ]]);
+    const records = written.find((r) => r.name === "records-example.test")!
+      .data as RecordsData;
+    assertEquals(records.complete, false);
+    const baselined = written.some((r) => r.name === scan.changes.baseline);
+    assertEquals(scan.changes.baselineUpdated, baselined);
+    assertEquals(baselined, compareWithIncomplete === true);
+    if (!compareWithIncomplete) {
+      assertStringIncludes(
+        scan.changes.note!,
+        "not kept as a baseline",
+      );
+    }
+  }
+});
+
+/** Runs enumerate against a store that persists between runs, as swamp does. */
+function chain(store: Record<string, Record<string, unknown>>) {
+  return async (fake: Fake, args: Record<string, unknown>, globalArgs = {}) => {
+    const { bin } = await fakeDnsrecon(fake);
+    const { context, getWrittenResources } = createModelTestContext({
+      methodName: "enumerate",
+      globalArgs: { dnsreconPath: bin, ...globalArgs },
+      storedResources: { ...store },
+    });
+    await exec("enumerate", { domain: "example.test", ...args }, context);
+    const written = getWrittenResources();
+    for (const r of written) store[r.name] = r.data as Record<string, unknown>;
+    return {
+      scan: store["scan-example.test"] as ScanData,
+      records: store["records-example.test"] as RecordsData,
+      names: written.map((r) => r.name),
+    };
+  };
+}
+const FAILED = "2026-12-18T00:00:00 ERROR A timeout error occurred.\n";
+const STD_ONLY = { ...PROFILE, types: ["std"] };
+const CRT_ONLY = { ...PROFILE, types: ["crt"] };
+const TXT_KEY = "TXT|example.test|v=spf1 -all";
+const withoutTxt = STD.filter((r) => r.type !== "TXT");
+
+Deno.test("an incomplete scan between complete ones doesn't become the baseline, and nothing is lost", async () => {
+  const run = chain({});
+  const first = await run({ output: STD }, {});
+  assertEquals(first.scan.changes.baselineUpdated, true);
+
+  const failed = await run({ output: [], log: FAILED }, {});
+  assertEquals(failed.scan.changes.baselineUpdated, false);
+  assertEquals(failed.scan.changes.notRechecked.length, 7);
+  assertStringIncludes(
+    failed.scan.changes.note!,
+    "compared with the last complete one",
+  );
+  assert(!failed.names.some((n) => n.startsWith("baseline-")));
+
+  // Compared with the first scan, not the failed one: nothing is "added".
+  const second = await run({ output: withoutTxt }, {});
+  assertEquals(second.scan.changes.comparedWith, first.records.scannedAt);
+  assertEquals(second.scan.changes.added, []);
+  assertEquals(second.scan.changes.pendingRemoval, [TXT_KEY]);
+
+  await run({ output: [], log: FAILED }, {});
+  const third = await run({ output: withoutTxt }, {});
+  assertEquals(third.scan.changes.removed, [TXT_KEY]);
+});
+
+Deno.test("with compareWithIncomplete, an incomplete scan becomes the baseline", async () => {
+  const run = chain({});
+  await run({ output: STD }, {}, { compareWithIncomplete: true });
+  const failed = await run({ output: [], log: FAILED }, {}, {
+    compareWithIncomplete: true,
   });
-  await exec("enumerate", { domain: "example.test" }, context);
-  const scan = getWrittenResources().find((r) =>
-    r.name === "scan-example.test"
-  )!.data as ScanData;
-  assertEquals([scan.complete, scan.errors], [false, [
-    "A timeout error occurred.",
-  ]]);
+  assertEquals(failed.scan.changes.baselineUpdated, true);
+  const next = await run({ output: STD }, {}, { compareWithIncomplete: true });
+  assertEquals(next.scan.changes.comparedWith, failed.records.scannedAt);
+  assertEquals(next.scan.changes.added, []); // stale records came back
+
+  // Unset again, an incomplete baseline left by the option is not used.
+  await run({ output: [], log: FAILED }, {}, { compareWithIncomplete: true });
+  const unset = await run({ output: STD }, {});
+  assertEquals(unset.scan.changes.comparedWith, null);
+  assertStringIncludes(unset.scan.changes.note!, "was incomplete");
+});
+
+Deno.test("scans of different types are each compared with their own kind", async () => {
+  const run = chain({});
+  const std1 = await run({ output: STD }, {});
+  const crt1 = await run({ output: [], log: FAILED }, { types: ["crt"] });
+  assertStringIncludes(crt1.scan.changes.note!, "not kept as a baseline");
+  const crt2 = await run({ output: STD }, { types: ["crt"] });
+  assertEquals(crt2.scan.changes.comparedWith, null); // not the failed crt scan
+  const std2 = await run({ output: STD }, {});
+  assertEquals(std2.scan.changes.comparedWith, std1.records.scannedAt);
+  assertEquals(std2.scan.changes.added, []);
+  assert(std1.scan.changes.baseline !== crt2.scan.changes.baseline);
+});
+
+Deno.test("upgrading: old records from an incomplete scan are not a baseline", async () => {
+  const run = chain({
+    "records-example.test": stored([], CRT_ONLY, T0),
+    "scan-example.test": { startedAt: T0, complete: false },
+  });
+  const crt = await run({ output: STD }, { types: ["crt"] });
+  assertEquals(crt.scan.changes.comparedWith, null);
+  assert(
+    !crt.names.some((n) =>
+      n.startsWith("baseline-") && n !== crt.scan.changes.baseline
+    ),
+  );
+  assertStringIncludes(crt.scan.changes.note!, "was incomplete");
+  // Legacy records of other settings that were incomplete: not kept, and said so.
+  const other = chain({
+    "records-example.test": stored([], STD_ONLY, T0),
+    "scan-example.test": { startedAt: T0, complete: false },
+  });
+  const crt2 = await other({ output: STD }, { types: ["crt"] });
+  assertStringIncludes(
+    crt2.scan.changes.note!,
+    "it is not kept as a baseline: it was incomplete",
+  );
+  assertEquals(crt2.names.filter((n) => n.startsWith("baseline-")), [
+    crt2.scan.changes.baseline,
+  ]);
+});
+
+Deno.test("upgrading: old complete records are kept as their profile's baseline before being overwritten", async () => {
+  const old = parseOutput(STD, T0).records;
+  const legacy = {
+    "records-example.test": stored(old, STD_ONLY, T0),
+    "scan-example.test": { startedAt: T0, complete: true },
+  };
+
+  // First scan after the upgrade is incomplete: the old records become the
+  // baseline, so the next complete scan still compares with them.
+  let run = chain({ ...legacy });
+  const failed = await run({ output: withoutTxt, log: FAILED }, {});
+  assertEquals(failed.scan.changes.comparedWith, T0);
+  assert(failed.names.includes(failed.scan.changes.baseline!));
+  const next = await run({ output: withoutTxt }, {});
+  assertEquals(next.scan.changes.comparedWith, T0);
+  assertEquals(next.scan.changes.pendingRemoval, [TXT_KEY]);
+
+  // First scan after the upgrade has another profile: the old records still
+  // become the std baseline.
+  run = chain({ ...legacy });
+  const crt = await run({ output: STD }, { types: ["crt"] });
+  const stdBaseline = `baseline-example.test-${await profileKey(STD_ONLY)}`;
+  assert(crt.names.includes(stdBaseline));
+  const std = await run({ output: STD }, {});
+  assertEquals(std.scan.changes.comparedWith, T0);
+
+  // Old records whose completeness can't be told are not seeded by default.
+  run = chain({ "records-example.test": stored(old, STD_ONLY, T0) });
+  const unknown = await run({ output: STD }, { types: ["crt"] });
+  assert(!unknown.names.includes(stdBaseline));
+  // ...but are with compareWithIncomplete, still marked as unknown, so they
+  // are not used once it is unset.
+  run = chain({ "records-example.test": stored(old, STD_ONLY, T0) });
+  const opted = await run({ output: STD }, { types: ["crt"] }, {
+    compareWithIncomplete: true,
+  });
+  assert(opted.names.includes(stdBaseline));
+  const later = await run({ output: STD }, {});
+  assertEquals(later.scan.changes.comparedWith, null);
+  assertStringIncludes(later.scan.changes.note!, "older version");
+});
+
+Deno.test("upgrading: legacy name servers are normalized, so their data still matches", async () => {
+  const old = parseOutput(STD, T0).records;
+  const run = chain({
+    "records-example.test": stored(old, {
+      ...STD_ONLY,
+      nameServers: ["NS1.Example.test"],
+    }, T0),
+    "scan-example.test": { startedAt: T0, complete: true },
+  });
+  const next = await run({ output: STD }, {}, {
+    nameServers: ["ns1.example.test"],
+  });
+  assertEquals(next.scan.changes.comparedWith, T0);
+});
+
+Deno.test("seeding never overwrites a baseline, and only legacy records are carried over", async () => {
+  const old = parseOutput(STD, T0).records;
+  const stdBaseline = `baseline-example.test-${await profileKey(STD_ONLY)}`;
+  // A baseline already exists for the legacy records' profile: left alone.
+  let run = chain({
+    "records-example.test": stored(old, STD_ONLY, T0),
+    "scan-example.test": { startedAt: T0, complete: true },
+    [stdBaseline]: { ...stored(old, STD_ONLY, T1), complete: true },
+  });
+  const crt = await run({ output: STD }, { types: ["crt"] });
+  assertEquals(crt.names.filter((n) => n.startsWith("baseline-")), [
+    crt.scan.changes.baseline,
+  ]);
+
+  // Records this version wrote are not a fallback: deleting a baseline starts
+  // its comparison over, and nothing recreates it from records-<target>.
+  run = chain({
+    "records-example.test": { ...stored(old, STD_ONLY, T0), complete: true },
+  });
+  const fresh = await run({ output: [], log: FAILED }, {});
+  assertEquals(fresh.scan.changes.comparedWith, null);
+  assert(!fresh.names.some((n) => n.startsWith("baseline-")));
+});
+
+Deno.test("baselines are written before records-<target> is overwritten", async () => {
+  const old = parseOutput(STD, T0).records;
+  for (const types of [["std"], ["crt"]]) {
+    const { bin } = await fakeDnsrecon({ output: STD });
+    const { context, getWrittenResources } = createModelTestContext({
+      methodName: "enumerate",
+      globalArgs: { dnsreconPath: bin },
+      storedResources: {
+        "records-example.test": stored(old, STD_ONLY, T0),
+        "scan-example.test": { startedAt: T0, complete: true },
+      },
+    });
+    await exec("enumerate", { domain: "example.test", types }, context);
+    const names = getWrittenResources().map((r) => r.name);
+    const records = names.indexOf("records-example.test");
+    const stdBaseline = `baseline-example.test-${await profileKey(STD_ONLY)}`;
+    assert(names.indexOf(stdBaseline) >= 0);
+    assert(names.indexOf(stdBaseline) < records, names.join(", "));
+    assert(
+      names.filter((n) => n.startsWith("baseline-")).every((n) =>
+        names.indexOf(n) < records
+      ),
+    );
+    if (types[0] === "crt") {
+      const scan = getWrittenResources().find((r) =>
+        r.name === "scan-example.test"
+      )!.data as ScanData;
+      assertStringIncludes(
+        scan.changes.note!,
+        "it is kept as the baseline for its own settings",
+      );
+    }
+  }
 });
 
 Deno.test("enumerate treats unreadable stored records as a first scan", async () => {
@@ -849,6 +1226,11 @@ Deno.test("reverse sweeps a range with -t rvl and refuses large ranges", async (
   )!
     .data as RecordsData;
   assertEquals(records.records[0].key, "PTR|host1.example.test|192.0.2.1");
+  const scan = getWrittenResources().find((r) =>
+    r.name === "scan-rvl+192.0.2.0+30"
+  )!.data as ScanData;
+  assertStringIncludes(scan.changes.baseline!, "baseline-rvl+192.0.2.0+30-");
+  assert(getWrittenResources().some((r) => r.name === scan.changes.baseline));
 
   await assertRejects(
     () => exec("reverse", { range: "10.0.0.0/8" }, context),

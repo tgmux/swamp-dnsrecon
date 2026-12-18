@@ -13,8 +13,9 @@ swamp data, so you can see what changed between scans of the same target.
   trailing dot removed. A record is identified by what is in DNS, not by the
   addresses dnsrecon resolves for it, so a mail provider answering with
   different IPs is not a change.
-- **Each scan is compared with the previous one** of the same target, when both
-  looked for the same things the same way. Removals are counted carefully: see
+- **Each scan is compared with a baseline**: the last complete scan of the same
+  target with the same settings. Scans of other types, and scans that went
+  wrong, don't disturb it. Removals are counted carefully: see
   [When records count as removed](#when-records-count-as-removed).
 - **Name server checks become findings:** zone transfer allowed (high),
   recursion advertised (medium), BIND version disclosed (low).
@@ -53,16 +54,17 @@ swamp behavior run dnsrecon reverse --input range=192.0.2.0/24
 
 ### Global arguments
 
-| Argument               | Default              | Notes                                                                                     |
-| ---------------------- | -------------------- | ----------------------------------------------------------------------------------------- |
-| `dnsreconPath`         | `dnsrecon` on `PATH` |                                                                                           |
-| `nameServers`          | the target's SOA     | `-n`. IPs, hostnames, `https://` DoH, `tls://` DoT, `quic://` DoQ (1.6: IPs and DoH only) |
-| `lifetime`             | 3 (dnsrecon's)       | `--lifetime`, seconds per DNS answer                                                      |
-| `threads`              | 32 (dnsrecon's)      | `--threads`                                                                               |
-| `tcp`                  | false                | `--tcp`                                                                                   |
-| `skipNameServerChecks` | false                | `--disable_check_recursion --disable_check_bindversion`                                   |
-| `timeoutSeconds`       | 900                  | dnsrecon is killed after this long and the run fails                                      |
-| `removeAfterMisses`    | 2                    | Complete scans in a row a record must be missing from to count as removed                 |
+| Argument                | Default              | Notes                                                                                     |
+| ----------------------- | -------------------- | ----------------------------------------------------------------------------------------- |
+| `dnsreconPath`          | `dnsrecon` on `PATH` |                                                                                           |
+| `nameServers`           | the target's SOA     | `-n`. IPs, hostnames, `https://` DoH, `tls://` DoT, `quic://` DoQ (1.6: IPs and DoH only) |
+| `lifetime`              | 3 (dnsrecon's)       | `--lifetime`, seconds per DNS answer                                                      |
+| `threads`               | 32 (dnsrecon's)      | `--threads`                                                                               |
+| `tcp`                   | false                | `--tcp`                                                                                   |
+| `skipNameServerChecks`  | false                | `--disable_check_recursion --disable_check_bindversion`                                   |
+| `timeoutSeconds`        | 900                  | dnsrecon is killed after this long and the run fails                                      |
+| `removeAfterMisses`     | 2                    | Complete scans in a row a record must be missing from to count as removed                 |
+| `compareWithIncomplete` | false                | Let an incomplete scan become the baseline (see [Baselines](#baselines))                  |
 
 ### `enumerate` arguments
 
@@ -99,12 +101,13 @@ a range and a domain never share a name. IPv6 ranges are written out in full
 first (`2001:db8::/112` becomes `rvl+2001_db8_0_0_0_0_0_0+112`), so one range
 has one history however it is typed.
 
-| Data               | Kind     | Contents                                                                                                                                                |
-| ------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `records-<target>` | resource | `target`, `kind`, `types`, `profile`, `scannedAt`, `count`, `staleCount`, `records[]`                                                                   |
-| `scan-<target>`    | resource | dnsrecon version and command, timing, `countsByType`, `complete`, `errors[]`, `warnings[]`, `nameServers[]`, `zoneTransfers[]`, `findings[]`, `changes` |
-| `raw-<target>`     | file     | dnsrecon's JSON output, with name server URLs redacted (see below)                                                                                      |
-| `log-<target>`     | file     | dnsrecon's console output, kept 30 days. Also written when the run fails, since it explains the failure; nothing else is written then.                  |
+| Data                           | Kind     | Contents                                                                                                                                                                                              |
+| ------------------------------ | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `records-<target>`             | resource | `target`, `kind`, `types`, `profile`, `scannedAt`, `complete`, `count`, `staleCount`, `records[]`: the latest scan, whatever its settings                                                             |
+| `baseline-<target>-<settings>` | resource | The same shape: the last complete scan with one set of settings (with `compareWithIncomplete`, the last scan), which the next scan with those settings is compared with (see [Baselines](#baselines)) |
+| `scan-<target>`                | resource | dnsrecon version and command, timing, `countsByType`, `complete`, `errors[]`, `warnings[]`, `nameServers[]`, `zoneTransfers[]`, `findings[]`, `changes`                                               |
+| `raw-<target>`                 | file     | dnsrecon's JSON output, with name server URLs redacted (see below)                                                                                                                                    |
+| `log-<target>`                 | file     | dnsrecon's console output, kept 30 days. Also written when the run fails, since it explains the failure; nothing else is written then.                                                                |
 
 Each record has:
 
@@ -129,27 +132,68 @@ Name server URLs can carry an account id in their user info, path or query
 everything the behavior logs or stores shows them as scheme and host only
 (`https://dns.example/…`): `scan.command`, `raw-<target>`, `log-<target>`, and
 `profile.nameServers`, which adds a short hash of the full URL so that two
-different URLs still compare as different.
+different URLs still compare as different. In the profile, plain addresses and
+host names are lowercased and duplicates dropped, so `NS1.example.com` and
+`ns1.example.com` share a baseline.
 
 ```sh
 swamp data query 'behavior("dnsrecon") && name == "scan-example.com"' --select content
 ```
 
+### Baselines
+
+What a scan can find depends on its settings, the `profile`: the types, name
+servers, TCP, and with `brt` the word list (by content hash) and wildcard
+options. A `std` scan and a `crt` scan of the same domain return different
+records, so comparing one with the other would report most records as added or
+missing. Each profile of a target therefore keeps its own baseline,
+`baseline-<target>-<settings>`, where `<settings>` is a 12-character hash of the
+profile. `changes.baseline` names it. You can alternate `std` and `crt` scans of
+a domain, and each is compared with the last complete scan of its own kind.
+
+By default only a **complete** scan (see below) becomes the baseline. An
+incomplete one is still written to `records-<target>` and `scan-<target>`, with
+`changes.baselineUpdated: false`, and the next scan is compared with the last
+complete one. Otherwise a single failed lookup, or crt.sh being down, would make
+the next scan report everything it finds as added. The cost: a record first seen
+in an incomplete scan is `added` again in the next complete one, and a record
+that only an incomplete scan saw doesn't reset its missed-scan tally.
+
+Set `compareWithIncomplete: true` to let incomplete scans become baselines too.
+With it unset, a baseline that is incomplete (written while it was set) isn't
+used, and the scan counts as a first scan.
+
+Upgrading from version 2026.12.18.1, which kept no baselines: the latest
+`records-<target>` it wrote is carried over if it was complete (any, with
+`compareWithIncomplete`). That version didn't store `complete`, so it is taken
+from the `scan-<target>` written at the same time; if that can't tell, the
+records count as of unknown completeness, and are carried over only with
+`compareWithIncomplete`, and not used once it is unset. Records that are carried
+over become the baseline of their own profile before `records-<target>` is
+overwritten, whatever the first scan after the upgrade looks for; a first scan
+with the same profile that becomes the baseline replaces them as usual. Only the
+latest version is carried over: if you alternated scan types, the other types
+start again from a first scan. The `note` says what happened.
+
+`comparedWith` and `added` now mean "since the baseline", not "since the
+previous scan". Anything that compares consecutive `scan-<target>` versions
+should allow for this.
+
 ### When records count as removed
 
-`changes` compares this scan with the last `records-<target>`:
+`changes` compares this scan with the baseline:
 
-- `comparedWith` is null, with a `note`, on the first scan of a target, and when
-  the `profile` differs: the types, name servers, TCP, or with `brt` the word
-  list (by content hash) and wildcard options. Each of those changes what a scan
-  can find.
-- `added` lists records the previous records didn't have.
+- `comparedWith` is null, with a `note`, on the first scan of a target with
+  these settings, and when the only baseline is incomplete and
+  `compareWithIncomplete` is not set.
+- `added` lists records the baseline didn't have.
 - A record missing from a **complete** scan goes to `pendingRemoval` and stays
   in `records-<target>` marked `stale`. Only when it has been missing from
   `removeAfterMisses` complete scans (2 by default) does it go to `removed` and
-  leave. Incomplete scans in between neither count nor reset the tally; a scan
-  that returns the record does. dnsrecon turns DNS timeouts into empty answers
-  without reporting them, so one miss isn't proof.
+  leave. Incomplete scans in between don't count; a complete scan that returns
+  the record resets the tally (with `compareWithIncomplete`, an incomplete one
+  does too). dnsrecon turns DNS timeouts into empty answers without reporting
+  them, so one miss isn't proof.
 - A scan is **incomplete** (`complete: false`) when dnsrecon logged errors:
   timeouts it did report, failed lookups, a zone transfer that broke off, or an
   external source such as crt.sh failing after its retries. They are in

@@ -1,6 +1,7 @@
 /**
  * Runs dnsrecon (https://github.com/darkoperator/dnsrecon) and keeps what it
- * finds as swamp data, so consecutive scans of the same target can be compared.
+ * finds as swamp data, so each scan can be compared with the last complete scan
+ * of the same target with the same settings.
  *
  * - `enumerate` runs one or more enumeration types (std, axfr, srv, crt, brt, …)
  *   against a domain.
@@ -12,7 +13,11 @@
  *   removed;
  * - `scan-<target>`: counts, name server checks, findings (open zone transfer,
  *   recursion, BIND version disclosure), dnsrecon's errors, and what changed
- *   since the last comparable scan of the same target;
+ *   since the baseline;
+ * - `baseline-<target>-<settings>`: the last complete scan of the target with
+ *   the same settings (types, name servers, …), or with `compareWithIncomplete`
+ *   the last scan, which the next such scan is compared with, so scans of
+ *   different types don't disturb each other;
  * - dnsrecon's raw JSON and its log as files.
  *
  * dnsrecon is not bundled: install it and point `dnsreconPath` at it if it is
@@ -154,6 +159,9 @@ export const GlobalArgsSchema = z.object({
   removeAfterMisses: z.number().int().min(1).optional().describe(
     "Count a record as removed once this many complete scans in a row have not returned it. Default 2: dnsrecon turns DNS timeouts into empty answers without saying so, so one miss is not proof.",
   ),
+  compareWithIncomplete: z.boolean().optional().describe(
+    "Let a scan in which dnsrecon logged errors become the baseline the next scan is compared with. Default false: only complete scans become baselines, so a failed lookup or a failed external source (crt.sh) never makes the next scan report everything as added.",
+  ),
 });
 /** Parsed global arguments. */
 export type GlobalArgs = z.infer<typeof GlobalArgsSchema>;
@@ -261,6 +269,9 @@ const RecordsSchema = z.object({
   types: z.array(z.string()),
   profile: ProfileSchema,
   scannedAt: z.string(),
+  complete: z.boolean().optional().describe(
+    "false if dnsrecon logged errors in this scan. Absent in records written before version 2026.12.18.2.",
+  ),
   count: z.number().describe("Records this scan returned"),
   staleCount: z.number().describe(
     "Records kept from earlier scans that this scan did not return",
@@ -318,8 +329,14 @@ const ScanSchema = z.object({
   ),
   findings: z.array(FindingSchema),
   changes: z.object({
+    baseline: z.string().optional().describe(
+      "Data name of the baseline for this target and these settings. Absent in scans written before version 2026.12.18.2.",
+    ),
+    baselineUpdated: z.boolean().optional().describe(
+      "Whether this scan became the baseline. false for an incomplete scan unless compareWithIncomplete is set. Absent in scans written before version 2026.12.18.2.",
+    ),
     comparedWith: z.string().nullable().describe(
-      "scannedAt of the previous scan compared against",
+      "scannedAt of the baseline compared against",
     ),
     note: z.string().nullable(),
     added: z.array(z.string()),
@@ -613,6 +630,97 @@ function profileDiff(a: Profile, b: Profile): string[] {
   );
 }
 
+type Changes = Omit<ScanData["changes"], "baseline" | "baselineUpdated">;
+
+/** Short, stable id of a profile, used to name its baseline. */
+export async function profileKey(p: Profile): Promise<string> {
+  const canonical = JSON.stringify(
+    (Object.keys(p) as (keyof Profile)[]).sort().map((k) => [k, p[k]]),
+  );
+  return (await sha256Text(canonical)).slice(0, 12);
+}
+
+/**
+ * The target's latest records, if an older version wrote them: before baselines
+ * existed, they were what the next scan was compared with. They have no
+ * `complete` field; it is taken from the scan written with them (same
+ * timestamp) and stays unset, meaning possibly incomplete, if that can't tell.
+ * Their name servers are normalized as `profileNameServers` now does.
+ */
+export function legacyRecords(
+  records: unknown,
+  scan: unknown,
+): { data: RecordsData | null; unreadable: boolean } {
+  if (records == null) return { data: null, unreadable: false };
+  const parsed = RecordsSchema.safeParse(records);
+  if (!parsed.success) return { data: null, unreadable: true };
+  if (parsed.data.complete !== undefined) {
+    return { data: null, unreadable: false };
+  }
+  const data = {
+    ...parsed.data,
+    profile: {
+      ...parsed.data.profile,
+      nameServers: canonicalNameServers(parsed.data.profile.nameServers),
+    },
+  };
+  const sc = (scan ?? {}) as { startedAt?: unknown; complete?: unknown };
+  if (sc.startedAt === data.scannedAt && typeof sc.complete === "boolean") {
+    data.complete = sc.complete;
+  }
+  return { data, unreadable: false };
+}
+
+/**
+ * Choose what a scan is compared with: the stored baseline for its profile or,
+ * when there is none, legacy records (see `legacyRecords`) scanned with the
+ * same profile. One that is incomplete, or may be, is used only when
+ * `compareWithIncomplete` is set.
+ */
+export function pickBaseline(
+  stored: {
+    baseline: unknown;
+    legacy: ReturnType<typeof legacyRecords>;
+  },
+  profile: Profile,
+  compareWithIncomplete: boolean,
+): { previous: RecordsData | null; note: string | null } {
+  const unreadable = {
+    previous: null,
+    note:
+      "the stored records could not be read, so this counts as a first scan",
+  };
+  let candidate: RecordsData | null = null;
+  if (stored.baseline != null) {
+    const parsed = RecordsSchema.safeParse(stored.baseline);
+    if (!parsed.success) return unreadable;
+    candidate = parsed.data;
+  } else if (stored.legacy.unreadable) {
+    return unreadable;
+  } else if (stored.legacy.data) {
+    if (profileDiff(stored.legacy.data.profile, profile).length) {
+      return {
+        previous: null,
+        note:
+          `first scan with these settings since the upgrade to version 2026.12.18.2: the latest scan by an older version (${stored.legacy.data.scannedAt}) had other settings`,
+      };
+    }
+    candidate = stored.legacy.data;
+  }
+  if (!candidate) return { previous: null, note: null };
+  if (candidate.complete !== true && !compareWithIncomplete) {
+    const why = candidate.complete === false
+      ? "was incomplete"
+      : "comes from an older version that did not record whether it was complete";
+    return {
+      previous: null,
+      note:
+        `not compared: the baseline for these settings (${candidate.scannedAt}) ${why}, and compareWithIncomplete is not set`,
+    };
+  }
+  return { previous: candidate, note: null };
+}
+
 /**
  * Compare this scan with the previous records of the same target, and work out
  * what to store: this scan's records plus earlier ones that are missing but do
@@ -627,13 +735,13 @@ export function diff(
     complete: boolean;
     removeAfterMisses: number;
   },
-): { changes: ScanData["changes"]; stored: DnsRecord[] } {
+): { changes: Changes; stored: DnsRecord[] } {
   const none = { added: [], removed: [], pendingRemoval: [], notRechecked: [] };
   if (!previous) {
     return {
       changes: {
         comparedWith: null,
-        note: "first scan of this target",
+        note: "first scan of this target with these settings",
         ...none,
       },
       stored: current,
@@ -725,7 +833,14 @@ async function sha256Text(text: string): Promise<string> {
   return [...hash].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** Name servers as the profile stores them: redacted, plus a short hash when redaction changed them. */
+/** Plain addresses and host names lowercased (URLs kept as they are), deduplicated and sorted. */
+export function canonicalNameServers(list: string[]): string[] {
+  return [
+    ...new Set(list.map((ns) => ns.includes("://") ? ns : ns.toLowerCase())),
+  ].sort();
+}
+
+/** Name servers as the profile stores them: redacted, plus a short hash when redaction changed them, then canonical. */
 export async function profileNameServers(
   list: string[] | undefined,
 ): Promise<string[]> {
@@ -733,10 +848,10 @@ export async function profileNameServers(
   for (const ns of splitNameServers(list)) {
     const shown = redactNameServer(ns);
     out.push(
-      shown === ns ? ns : `${shown} #${(await sha256Text(ns)).slice(0, 12)}`,
+      shown !== ns ? `${shown} #${(await sha256Text(ns)).slice(0, 12)}` : ns,
     );
   }
-  return out.sort();
+  return canonicalNameServers(out);
 }
 
 /** Replace every given name server URL in some text with its redacted form. */
@@ -929,22 +1044,66 @@ async function run(
       !g.skipNameServerChecks,
     );
 
-    const stored = (await context.readResource?.(`records-${name}`)) ?? null;
-    const prior = stored ? RecordsSchema.safeParse(stored) : null;
-    const { changes, stored: keep } = diff(
-      prior?.success ? prior.data : null,
-      records,
-      profile,
-      {
-        zoneTransferSucceeded: zoneTransfers.some((z) => z.success),
-        complete: errors.length === 0,
-        removeAfterMisses: g.removeAfterMisses ?? 2,
-      },
+    const complete = errors.length === 0;
+    const compareWithIncomplete = g.compareWithIncomplete ?? false;
+    const baselineName = `baseline-${name}-${await profileKey(profile)}`;
+    const read = async (n: string) => (await context.readResource?.(n)) ?? null;
+    const legacy = legacyRecords(
+      await read(`records-${name}`),
+      await read(`scan-${name}`),
     );
-    if (prior && !prior.success) {
-      changes.note =
-        "the stored records could not be read, so this counts as a first scan";
+    const picked = pickBaseline(
+      { baseline: await read(baselineName), legacy },
+      profile,
+      compareWithIncomplete,
+    );
+    // Legacy records are about to be overwritten: keep them as the baseline
+    // of their own profile, if they would be one.
+    let seed: { name: string; data: RecordsData } | null = null;
+    if (
+      legacy.data && (legacy.data.complete === true || compareWithIncomplete)
+    ) {
+      const seedName = `baseline-${name}-${await profileKey(
+        legacy.data.profile,
+      )}`;
+      if ((await read(seedName)) == null) {
+        seed = { name: seedName, data: legacy.data };
+      }
     }
+    // What became of legacy records of other settings.
+    let legacyNote: string | null = null;
+    if (legacy.data && profileDiff(legacy.data.profile, profile).length) {
+      if (seed) {
+        legacyNote = "it is kept as the baseline for its own settings";
+      } else if (legacy.data.complete !== true && !compareWithIncomplete) {
+        legacyNote = `it is not kept as a baseline: ${
+          legacy.data.complete === false
+            ? "it was incomplete"
+            : "whether it was complete is unknown"
+        }, and compareWithIncomplete is not set`;
+      }
+    }
+    const diffed = diff(picked.previous, records, profile, {
+      zoneTransferSucceeded: zoneTransfers.some((z) => z.success),
+      complete,
+      removeAfterMisses: g.removeAfterMisses ?? 2,
+    });
+    const keep = diffed.stored;
+    const baselineUpdated = complete || compareWithIncomplete;
+    const notes = [picked.note ?? diffed.changes.note, legacyNote];
+    if (!baselineUpdated) {
+      notes.push(
+        picked.previous
+          ? `this scan is incomplete, so the next scan is compared with the last complete one (${picked.previous.scannedAt})`
+          : "this scan is incomplete, so it was not kept as a baseline",
+      );
+    }
+    const changes: ScanData["changes"] = {
+      baseline: baselineName,
+      baselineUpdated,
+      ...diffed.changes,
+      note: notes.filter(Boolean).join("; ") || null,
+    };
 
     const countsByType: Record<string, number> = {};
     for (const r of records) {
@@ -957,6 +1116,7 @@ async function run(
       types: profile.types,
       profile,
       scannedAt,
+      complete,
       count: records.length,
       staleCount: keep.length - records.length,
       records: keep,
@@ -973,7 +1133,7 @@ async function run(
         Math.round((finishedAt.getTime() - startedAt.getTime()) / 100) / 10,
       recordCount: records.length,
       countsByType,
-      complete: errors.length === 0,
+      complete,
       errors,
       warnings,
       nameServers,
@@ -981,6 +1141,18 @@ async function run(
       findings,
       changes,
     };
+    // Baselines first: if a later write fails, the legacy records they
+    // replace are not yet gone.
+    if (seed && !(baselineUpdated && seed.name === baselineName)) {
+      handles.push(
+        await context.writeResource("baseline", seed.name, seed.data),
+      );
+    }
+    if (baselineUpdated) {
+      handles.push(
+        await context.writeResource("baseline", baselineName, recordsData),
+      );
+    }
     handles.push(
       await context.createFileWriter("raw", `raw-${name}`).writeText(rawText),
       await context.writeResource("records", `records-${name}`, recordsData),
@@ -988,7 +1160,7 @@ async function run(
     );
 
     context.logger.info(
-      "{target}: {count} records, {findings} findings, +{added} -{removed} since last scan",
+      "{target}: {count} records, {findings} findings, +{added} -{removed} since the baseline",
       {
         target,
         count: records.length,
@@ -1022,7 +1194,7 @@ async function run(
 /** The `@dodgy-cloud/dnsrecon` behavior: `enumerate` a domain, or `reverse` an IP range. */
 export const behavior = {
   type: "@dodgy-cloud/dnsrecon",
-  version: "2026.12.18.1",
+  version: "2026.12.18.2",
   globalArguments: GlobalArgsSchema,
   resources: {
     records: {
@@ -1034,10 +1206,17 @@ export const behavior = {
     },
     scan: {
       description:
-        "One scan of a target: counts, name server checks, findings, dnsrecon errors, and changes since the previous comparable scan",
+        "One scan of a target: counts, name server checks, findings, dnsrecon errors, and changes since the baseline",
       schema: ScanSchema,
       lifetime: "infinite",
       garbageCollection: 30,
+    },
+    baseline: {
+      description:
+        "The last complete scan of a target with one set of settings (types, name servers, TCP, word list), or with compareWithIncomplete the last scan: what the next scan with the same settings is compared with",
+      schema: RecordsSchema,
+      lifetime: "infinite",
+      garbageCollection: 5,
     },
   },
   files: {
@@ -1058,7 +1237,7 @@ export const behavior = {
   methods: {
     enumerate: {
       description:
-        "Enumerate a domain's DNS with dnsrecon (std by default; also axfr, srv, caa, crt, brt, zonewalk, bing, yand, tld) and record what changed since the last scan",
+        "Enumerate a domain's DNS with dnsrecon (std by default; also axfr, srv, caa, crt, brt, zonewalk, bing, yand, tld) and record what changed since the last complete scan with the same settings",
       arguments: EnumerateArgsSchema,
       execute: async (args: EnumerateArgs, context: Context) => {
         const domain = args.domain.toLowerCase().replace(/\.$/, "");
